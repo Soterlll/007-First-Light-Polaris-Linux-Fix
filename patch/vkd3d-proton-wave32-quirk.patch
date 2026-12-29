@@ -1,0 +1,136 @@
+diff --git a/include/vkd3d_shader.h b/include/vkd3d_shader.h
+--- a/include/vkd3d_shader.h
++++ b/include/vkd3d_shader.h
+@@ -595,7 +595,12 @@
+  * where denorms really matter to visual output. */
+ #define VKD3D_SHADER_QUIRK_FORCE_DENORM_LEGACY_FP16_CONVERSIONS (1ull << 40)
+ 
+-/* Bit 41 vacant */
++/* Emulate Wave32 semantics on hardware with a minimum subgroup size of 64 (e.g. GCN: Polaris / Vega).
++ * For compute-like shaders with more than 32 threads, wave intrinsics behave as if each 32-lane half of
++ * a wave64 was a separate wave (lane count 32, lane index in [0, 31], ballots restricted to the half, etc).
++ * Shaders which request [WaveSize(32)] are allowed to run on wave64 hardware as well.
++ * Implies CLAMP_WAVE_SIZE_TO_THREAD_GROUP32. Harmless, but pointless, on hardware that can do wave32. */
++#define VKD3D_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64 (1ull << 41)
+ 
+ #define VKD3D_SHADER_QUIRK_LEGACY_MEMORY_MODEL_COHERENT_IMAGES (1ull << 42)
+ 
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9439,6 +9439,24 @@
+             options1->WaveLaneCountMin, options1->WaveLaneCountMax);
+     }
+ 
++    if (options1->WaveLaneCountMin > 32)
++    {
++        char wave32_env[8];
++
++        if (vkd3d_get_env_var("VKD3D_DISABLE_WAVE32_EMULATION", wave32_env, sizeof(wave32_env)) &&
++                strcmp(wave32_env, "0") != 0)
++        {
++            INFO("Wave32 emulation: DISABLED by VKD3D_DISABLE_WAVE32_EMULATION (WaveLaneCountMin = %u).\n",
++                    options1->WaveLaneCountMin);
++        }
++        else
++        {
++            INFO("Wave32 emulation: ACTIVE for compute-like shaders with more than 32 threads "
++                    "(WaveLaneCountMin = %u). Shaders compiled before this build may be served from the shader cache.\n",
++                    options1->WaveLaneCountMin);
++        }
++    }
++
+     if (device->vk_info.AMD_shader_core_properties)
+     {
+         const VkPhysicalDeviceShaderCorePropertiesAMD *amd = &device->device_info.shader_core_properties;
+diff --git a/libs/vkd3d-shader/dxil.c b/libs/vkd3d-shader/dxil.c
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -23,6 +23,7 @@
+ #include "vkd3d_shader_private.h"
+ #include "vkd3d_utf8.h"
+ #include "vkd3d_string.h"
++#include "vkd3d_platform.h"
+ #include <inttypes.h>
+ #include <stdio.h>
+ #include <dxil_spirv_c.h>
+@@ -710,6 +711,7 @@
+     { VKD3D_SHADER_QUIRK_FORCE_NONUNIFORM_RT, DXIL_SPV_SHADER_QUIRK_FORCE_NONUNIFORM },
+     { VKD3D_SHADER_QUIRK_FORCE_DENORM_LEGACY_FP16_CONVERSIONS, DXIL_SPV_SHADER_QUIRK_FORCE_DENORM_PRESERVE_FP16_CONVERSIONS },
+     { VKD3D_SHADER_QUIRK_LEGACY_MEMORY_MODEL_COHERENT_IMAGES, DXIL_SPV_SHADER_QUIRK_FORCE_LEGACY_MEMORY_MODEL_COHERENT_IMAGES },
++    { VKD3D_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64, DXIL_SPV_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64 },
+ };
+ 
+ static bool vkd3d_dxil_converter_set_quirks(dxil_spv_converter converter,
+@@ -1513,6 +1515,21 @@
+     return VKD3D_OK;
+ }
+ 
++/* Wave32 emulation is enabled automatically on hardware whose minimum subgroup size is above 32
++ * (e.g. GCN: Polaris / Vega). Setting VKD3D_DISABLE_WAVE32_EMULATION=1 turns that off, for A/B testing. */
++static bool vkd3d_shader_wave32_emulation_disabled(void)
++{
++    static int cached = -1; /* Benign race: every thread computes the same value. */
++    char env[8];
++
++    if (cached < 0)
++    {
++        cached = vkd3d_get_env_var("VKD3D_DISABLE_WAVE32_EMULATION", env, sizeof(env)) &&
++                strcmp(env, "0") != 0;
++    }
++    return cached != 0;
++}
++
+ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
+         struct vkd3d_shader_code *spirv,
+         struct vkd3d_shader_code_debug *spirv_debug,
+@@ -1569,6 +1586,10 @@
+     }
+ 
+     quirks = vkd3d_shader_compile_arguments_select_quirks(compiler_args, hash, quirk_entry);
++    if (compiler_args && compiler_args->min_subgroup_size > 32 && !vkd3d_shader_wave32_emulation_disabled())
++        quirks |= VKD3D_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64;
++    if (quirks & VKD3D_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64)
++        quirks |= VKD3D_SHADER_QUIRK_CLAMP_WAVE_SIZE_TO_THREAD_GROUP32;
+     if (quirks & VKD3D_SHADER_QUIRK_FORCE_COMPUTE_BARRIER)
+         spirv->meta.flags |= VKD3D_SHADER_META_FLAG_FORCE_COMPUTE_BARRIER_AFTER_DISPATCH;
+     if (quirks & VKD3D_SHADER_QUIRK_FORCE_PRE_COMPUTE_BARRIER)
+@@ -1734,12 +1755,25 @@
+ 
+     if ((stage == DXIL_SPV_STAGE_COMPUTE || stage == DXIL_SPV_STAGE_MESH || stage == DXIL_SPV_STAGE_AMPLIFICATION) &&
+         wave_size_max == 32 &&
+-        (quirks & VKD3D_SHADER_QUIRK_CLAMP_WAVE_SIZE_TO_THREAD_GROUP32) &&
++        (((quirks & VKD3D_SHADER_QUIRK_CLAMP_WAVE_SIZE_TO_THREAD_GROUP32) &&
++        spirv->meta.cs_workgroup_size[0] *
++        spirv->meta.cs_workgroup_size[1] *
++        spirv->meta.cs_workgroup_size[2] == 32) ||
++        /* dxil-spirv emulates Wave32 for larger thread groups, so wave64 hardware can run these as well. */
++        ((quirks & VKD3D_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64) &&
+         spirv->meta.cs_workgroup_size[0] *
+         spirv->meta.cs_workgroup_size[1] *
+-        spirv->meta.cs_workgroup_size[2] == 32)
++        spirv->meta.cs_workgroup_size[2] > 32)))
+     {
+         spirv->meta.flags |= VKD3D_SHADER_META_FLAG_ALLOW_WAVE32;
++        if ((quirks & VKD3D_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64) &&
++                spirv->meta.cs_workgroup_size[0] * spirv->meta.cs_workgroup_size[1] *
++                spirv->meta.cs_workgroup_size[2] > 32)
++        {
++            INFO("Wave32 emulation: allowing [WaveSize(32)] shader %016"PRIx64" (%u threads) on wave64 hardware.\n",
++                    hash, spirv->meta.cs_workgroup_size[0] * spirv->meta.cs_workgroup_size[1] *
++                    spirv->meta.cs_workgroup_size[2]);
++        }
+     }
+ 
+     if (compiler_args->promote_wave_size_heuristics)
+diff --git a/libs/vkd3d-shader/vkd3d_shader_main.c b/libs/vkd3d-shader/vkd3d_shader_main.c
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -428,6 +428,7 @@
+     ENTRY(DEBUG_FORCE_MIN_WAVE64),
+     ENTRY(FORCE_DENORM_LEGACY_FP16_CONVERSIONS),
+     ENTRY(LEGACY_MEMORY_MODEL_COHERENT_IMAGES),
++    ENTRY(EMULATE_WAVE32_ON_WAVE64),
+ };
+ #undef ENTRY
+ 

@@ -1,0 +1,791 @@
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 1be4db0..cdbceb0 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -10095,6 +10095,10 @@ void Converter::Impl::set_option(const OptionBase &cap)
+ 			options.quirks.clamp_wave_size_to_thread_group32 = true;
+ 			break;
+ 
++		case ShaderQuirk::EmulateWave32OnWave64:
++			options.quirks.emulate_wave32_on_wave64 = true;
++			break;
++
+ 		case ShaderQuirk::ForceNonUniform:
+ 			options.quirks.force_nonuniform = true;
+ 			break;
+@@ -10230,6 +10234,25 @@ void Converter::Impl::set_option(const OptionBase &cap)
+ 	}
+ }
+ 
++bool Converter::Impl::wave32_emulation_active() const
++{
++	if (!options.quirks.emulate_wave32_on_wave64)
++		return false;
++
++	// Only compute-like stages. Fragment shaders have helper lane and quad semantics that need separate treatment.
++	if (execution_model != spv::ExecutionModelGLCompute &&
++	    execution_model != spv::ExecutionModelMeshEXT &&
++	    execution_model != spv::ExecutionModelTaskEXT)
++		return false;
++
++	// With <= 32 threads, only the lower half of a wave64 is ever populated, so nothing to emulate.
++	// CLAMP_WAVE_SIZE_TO_THREAD_GROUP32 deals with the reported lane count for exactly 32 threads.
++	const unsigned num_threads = execution_mode_meta.workgroup_threads[0] *
++	                             execution_mode_meta.workgroup_threads[1] *
++	                             execution_mode_meta.workgroup_threads[2];
++	return num_threads > 32;
++}
++
+ void Converter::Impl::suggest_maximum_wave_size(unsigned wave_size)
+ {
+ 	if ((execution_mode_meta.heuristic_max_wave_size == 0 ||
+diff --git a/dxil_converter.hpp b/dxil_converter.hpp
+index 65fd6fb..37feb98 100644
+--- a/dxil_converter.hpp
++++ b/dxil_converter.hpp
+@@ -804,7 +804,8 @@ enum class ShaderQuirk : uint32_t
+     NonSemanticSignalConcurrentWorkgroup,
+ 	ForceNonUniform,
+ 	ForceDenormPreserveFP16Conversions,
+-	LegacyMemoryModelCoherentImages
++	LegacyMemoryModelCoherentImages,
++	EmulateWave32OnWave64
+ };
+ 
+ struct OptionShaderQuirk : OptionBase
+diff --git a/dxil_spirv_c.h b/dxil_spirv_c.h
+index c880ca5..dd52b1a 100644
+--- a/dxil_spirv_c.h
++++ b/dxil_spirv_c.h
+@@ -34,7 +34,7 @@ extern "C" {
+ #endif
+ 
+ #define DXIL_SPV_API_VERSION_MAJOR 2
+-#define DXIL_SPV_API_VERSION_MINOR 80
++#define DXIL_SPV_API_VERSION_MINOR 81
+ #define DXIL_SPV_API_VERSION_PATCH 0
+ 
+ #define DXIL_SPV_DESCRIPTOR_QA_INTERFACE_VERSION 2
+@@ -258,6 +258,11 @@ typedef enum dxil_spv_shader_quirk
+ 	 * Only engages soft-float path if fp16 denorms are not set in options. */
+ 	DXIL_SPV_SHADER_QUIRK_FORCE_DENORM_PRESERVE_FP16_CONVERSIONS = 17,
+ 	DXIL_SPV_SHADER_QUIRK_FORCE_LEGACY_MEMORY_MODEL_COHERENT_IMAGES = 18,
++	/* For compute-like shaders with more than 32 threads, emulate Wave32 semantics on hardware where the
++	 * subgroup size is 64 (e.g. GCN). Lane index, lane count, ballots, votes, reductions, etc. behave as if
++	 * the subgroup was split into two independent 32-wide waves. Implies nothing about the pipeline's
++	 * required subgroup size; the caller is responsible for letting such shaders run on wave64 hardware. */
++	DXIL_SPV_SHADER_QUIRK_EMULATE_WAVE32_ON_WAVE64 = 19,
+ 	DXIL_SPV_SHADER_QUIRK_INT_MAX = 0x7fffffff
+ } dxil_spv_shader_quirk;
+ 
+diff --git a/opcodes/converter_impl.hpp b/opcodes/converter_impl.hpp
+index 33d172a..3b53071 100644
+--- a/opcodes/converter_impl.hpp
++++ b/opcodes/converter_impl.hpp
+@@ -857,6 +857,7 @@ struct Converter::Impl
+ 			bool ignore_primitive_shading_rate = false;
+ 			bool robust_compute_quad_broadcast = false;
+ 			bool clamp_wave_size_to_thread_group32 = false;
++			bool emulate_wave32_on_wave64 = false;
+ 			bool non_semantic_signal_concurrent_workgroup = false;
+ 			bool force_nonuniform = false;
+ 			bool force_denorm_preserve_fp16_conversions = false;
+@@ -1119,6 +1120,8 @@ struct Converter::Impl
+ 	void decorate_relaxed_precision(const llvm::Type *type, spv::Id id, bool known_integer_sign);
+ 
+ 	void suggest_minimum_wave_size(unsigned wave_size);
++	// True if wave intrinsics in this shader must behave like Wave32 on a 64-wide subgroup.
++	bool wave32_emulation_active() const;
+ 	void suggest_maximum_wave_size(unsigned wave_size);
+ 
+ 	static NodeInputData get_node_input(llvm::MDNode *meta);
+diff --git a/opcodes/dxil/dxil_waveops.cpp b/opcodes/dxil/dxil_waveops.cpp
+index a7775d4..92caf8f 100644
+--- a/opcodes/dxil/dxil_waveops.cpp
++++ b/opcodes/dxil/dxil_waveops.cpp
+@@ -38,10 +38,261 @@ static bool wave_op_needs_helper_lane_masking(Converter::Impl &impl)
+ 	       !impl.execution_mode_meta.waveops_include_helper_lanes;
+ }
+ 
++static void add_vkmm_volatile(Converter::Impl &impl, Operation *op, spv::BuiltIn builtin);
++
++// ---------------------------------------------------------------------------------------------------------------
++// Wave32 emulation on wave64 hardware (EmulateWave32OnWave64 quirk).
++//
++// A Wave64 subgroup is treated as two independent Wave32 "logical waves": lanes [0, 31] and lanes [32, 63].
++// Ballots and votes are restricted to the half the invocation belongs to, lane indices are folded into [0, 31],
++// reductions use clustered operations with a cluster size of 32 and the remaining operations branch on the
++// half so that each half only sees its own invocations.
++// ---------------------------------------------------------------------------------------------------------------
++
++static spv::Id emit_wave32_local_invocation_id(Converter::Impl &impl)
++{
++	auto &builder = impl.builder();
++	spv::Id var_id = impl.spirv_module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId);
++	auto *load_op = impl.allocate(spv::OpLoad, builder.makeUintType(32));
++	load_op->add_id(var_id);
++	add_vkmm_volatile(impl, load_op, spv::BuiltInSubgroupLocalInvocationId);
++	impl.add(load_op);
++	return load_op->id;
++}
++
++static spv::Id emit_wave32_is_upper_half(Converter::Impl &impl, spv::Id *physical_lane_id = nullptr)
++{
++	auto &builder = impl.builder();
++	spv::Id local_id = emit_wave32_local_invocation_id(impl);
++
++	auto *upper_bit = impl.allocate(spv::OpBitwiseAnd, builder.makeUintType(32));
++	upper_bit->add_id(local_id);
++	upper_bit->add_id(builder.makeUintConstant(32));
++	impl.add(upper_bit);
++
++	auto *is_upper = impl.allocate(spv::OpINotEqual, builder.makeBoolType());
++	is_upper->add_id(upper_bit->id);
++	is_upper->add_id(builder.makeUintConstant(0));
++	impl.add(is_upper);
++
++	if (physical_lane_id)
++		*physical_lane_id = local_id;
++	return is_upper->id;
++}
++
++// A uvec4 ballot mask which only has the bits of the current invocation's half set.
++static spv::Id emit_wave32_half_mask(Converter::Impl &impl, spv::Id is_upper)
++{
++	auto &builder = impl.builder();
++	spv::Id uint_type = builder.makeUintType(32);
++	spv::Id zero = builder.makeUintConstant(0);
++	spv::Id all_ones = builder.makeUintConstant(~0u);
++
++	auto *mask_x = impl.allocate(spv::OpSelect, uint_type);
++	mask_x->add_ids({ is_upper, zero, all_ones });
++	impl.add(mask_x);
++
++	auto *mask_y = impl.allocate(spv::OpSelect, uint_type);
++	mask_y->add_ids({ is_upper, all_ones, zero });
++	impl.add(mask_y);
++
++	const spv::Id components[4] = { mask_x->id, mask_y->id, zero, zero };
++	return impl.build_vector(uint_type, components, 4);
++}
++
++// Physical subgroup ballot of the predicate, restricted to the lanes of the current half.
++static spv::Id emit_wave32_half_ballot(Converter::Impl &impl, spv::Id predicate, spv::Id is_upper)
++{
++	auto &builder = impl.builder();
++	spv::Id uvec4_type = builder.makeVectorType(builder.makeUintType(32), 4);
++	builder.addCapability(spv::CapabilityGroupNonUniformBallot);
++
++	auto *ballot = impl.allocate(spv::OpGroupNonUniformBallot, uvec4_type);
++	ballot->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
++	ballot->add_id(predicate);
++	impl.add(ballot);
++
++	auto *masked = impl.allocate(spv::OpBitwiseAnd, uvec4_type);
++	masked->add_ids({ ballot->id, emit_wave32_half_mask(impl, is_upper) });
++	impl.add(masked);
++	return masked->id;
++}
++
++// Converts a physical ballot that only has bits in one half into the value a Wave32 would return: uint4(mask, 0, 0, 0).
++static spv::Id emit_wave32_fold_to_logical_ballot(Converter::Impl &impl, spv::Id half_ballot)
++{
++	auto &builder = impl.builder();
++	spv::Id uint_type = builder.makeUintType(32);
++
++	auto *lo = impl.allocate(spv::OpCompositeExtract, uint_type);
++	lo->add_id(half_ballot);
++	lo->add_literal(0);
++	impl.add(lo);
++
++	auto *hi = impl.allocate(spv::OpCompositeExtract, uint_type);
++	hi->add_id(half_ballot);
++	hi->add_literal(1);
++	impl.add(hi);
++
++	auto *merged = impl.allocate(spv::OpBitwiseOr, uint_type);
++	merged->add_ids({ lo->id, hi->id });
++	impl.add(merged);
++
++	const spv::Id components[4] = { merged->id, builder.makeUintConstant(0),
++		                            builder.makeUintConstant(0), builder.makeUintConstant(0) };
++	return impl.build_vector(uint_type, components, 4);
++}
++
++// Takes a Wave32 style mask (uint4(mask, 0, 0, 0)) and moves it into the bit positions of the physical lanes.
++static spv::Id emit_wave32_logical_to_physical_mask(Converter::Impl &impl, spv::Id logical_mask)
++{
++	auto &builder = impl.builder();
++	spv::Id uint_type = builder.makeUintType(32);
++	spv::Id zero = builder.makeUintConstant(0);
++	spv::Id is_upper = emit_wave32_is_upper_half(impl);
++
++	auto *word = impl.allocate(spv::OpCompositeExtract, uint_type);
++	word->add_id(logical_mask);
++	word->add_literal(0);
++	impl.add(word);
++
++	auto *lo = impl.allocate(spv::OpSelect, uint_type);
++	lo->add_ids({ is_upper, zero, word->id });
++	impl.add(lo);
++
++	auto *hi = impl.allocate(spv::OpSelect, uint_type);
++	hi->add_ids({ is_upper, word->id, zero });
++	impl.add(hi);
++
++	const spv::Id components[4] = { lo->id, hi->id, zero, zero };
++	return impl.build_vector(uint_type, components, 4);
++}
++
++// Maps a Wave32 lane index into the physical lane index of the current half.
++static spv::Id emit_wave32_logical_to_physical_lane(Converter::Impl &impl, spv::Id logical_lane)
++{
++	auto &builder = impl.builder();
++	spv::Id uint_type = builder.makeUintType(32);
++	spv::Id is_upper = emit_wave32_is_upper_half(impl);
++
++	auto *base = impl.allocate(spv::OpSelect, uint_type);
++	base->add_ids({ is_upper, builder.makeUintConstant(32), builder.makeUintConstant(0) });
++	impl.add(base);
++
++	auto *folded = impl.allocate(spv::OpBitwiseAnd, uint_type);
++	folded->add_ids({ logical_lane, builder.makeUintConstant(31) });
++	impl.add(folded);
++
++	auto *physical = impl.allocate(spv::OpBitwiseOr, uint_type);
++	physical->add_ids({ base->id, folded->id });
++	impl.add(physical);
++	return physical->id;
++}
++
++static spv::Id emit_wave32_ballot_bit_count(Converter::Impl &impl, spv::Id half_ballot)
++{
++	auto &builder = impl.builder();
++	auto *count = impl.allocate(spv::OpGroupNonUniformBallotBitCount, builder.makeUintType(32));
++	count->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
++	count->add_literal(spv::GroupOperationReduce);
++	count->add_id(half_ballot);
++	impl.add(count);
++	builder.addCapability(spv::CapabilityGroupNonUniformBallot);
++	return count->id;
++}
++
++static bool emit_wave32_boolean_instruction(spv::Op opcode, Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	auto &builder = impl.builder();
++	builder.addCapability(spv::CapabilityGroupNonUniformVote);
++
++	if (opcode == spv::OpGroupNonUniformAllEqual)
++	{
++		// AllEqual over the whole subgroup would compare the two halves with each other.
++		spv::Id is_upper = emit_wave32_is_upper_half(impl);
++		const auto *value_type = instruction->getOperand(1)->getType();
++		spv::Id value = impl.get_id_for_value(instruction->getOperand(1));
++
++		if (value_type->getTypeID() == llvm::Type::TypeID::VectorTyID)
++		{
++			spv::Id scalar_type_id = impl.get_type_id(value_type->getScalarType());
++			spv::Id call_id = impl.spirv_module.get_helper_call_id(HelperCall::WaveHalfAllEqual, scalar_type_id);
++
++			unsigned num_components = value_type->getVectorNumElements();
++			auto *combine = impl.allocate(spv::OpCompositeConstruct, instruction);
++			for (unsigned i = 0; i < num_components; i++)
++			{
++				auto *extract = impl.allocate(spv::OpCompositeExtract, scalar_type_id);
++				extract->add_id(value);
++				extract->add_literal(i);
++				impl.add(extract);
++
++				auto *call = impl.allocate(spv::OpFunctionCall, builder.makeBoolType());
++				call->add_id(call_id);
++				call->add_id(extract->id);
++				call->add_id(is_upper);
++				impl.add(call);
++				combine->add_id(call->id);
++			}
++			impl.add(combine);
++		}
++		else
++		{
++			spv::Id call_id = impl.spirv_module.get_helper_call_id(HelperCall::WaveHalfAllEqual,
++			                                                       impl.get_type_id(value_type));
++			auto *call = impl.allocate(spv::OpFunctionCall, instruction);
++			call->add_id(call_id);
++			call->add_id(value);
++			call->add_id(is_upper);
++			impl.add(call);
++		}
++		return true;
++	}
++
++	// Any / All, derived from per-half ballots.
++	spv::Id is_upper = emit_wave32_is_upper_half(impl);
++	spv::Id predicate = impl.get_id_for_value(instruction->getOperand(1));
++	spv::Id true_count = emit_wave32_ballot_bit_count(impl, emit_wave32_half_ballot(impl, predicate, is_upper));
++
++	if (opcode == spv::OpGroupNonUniformAny)
++	{
++		auto *any = impl.allocate(spv::OpINotEqual, instruction);
++		any->add_ids({ true_count, builder.makeUintConstant(0) });
++		impl.add(any);
++	}
++	else
++	{
++		spv::Id active_count = emit_wave32_ballot_bit_count(
++			impl, emit_wave32_half_ballot(impl, builder.makeBoolConstant(true), is_upper));
++		auto *all = impl.allocate(spv::OpIEqual, instruction);
++		all->add_ids({ true_count, active_count });
++		impl.add(all);
++	}
++	return true;
++}
++
+ bool emit_wave_is_first_lane_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+ {
+ 	auto &builder = impl.builder();
+ 
++	if (impl.wave32_emulation_active())
++	{
++		// Elect would pick the first lane of the whole subgroup. We want the first active lane of each half.
++		spv::Id local_id = 0;
++		spv::Id is_upper = emit_wave32_is_upper_half(impl, &local_id);
++		spv::Id half_ballot = emit_wave32_half_ballot(impl, builder.makeBoolConstant(true), is_upper);
++
++		auto *lsb = impl.allocate(spv::OpGroupNonUniformBallotFindLSB, builder.makeUintType(32));
++		lsb->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
++		lsb->add_id(half_ballot);
++		impl.add(lsb);
++
++		auto *is_first = impl.allocate(spv::OpIEqual, instruction);
++		is_first->add_ids({ local_id, lsb->id });
++		impl.add(is_first);
++		return true;
++	}
++
+ 	if (wave_op_needs_helper_lane_masking(impl))
+ 	{
+ 		auto *is_helper = impl.allocate(spv::OpIsHelperInvocationEXT, builder.makeBoolType());
+@@ -76,6 +327,24 @@ static void add_vkmm_volatile(Converter::Impl &impl, Operation *op, spv::BuiltIn
+ 
+ bool emit_wave_builtin_instruction(spv::BuiltIn builtin, Converter::Impl &impl, const llvm::CallInst *instruction)
+ {
++	if (impl.wave32_emulation_active())
++	{
++		if (builtin == spv::BuiltInSubgroupSize)
++		{
++			impl.rewrite_value(instruction, impl.builder().makeUintConstant(32));
++			return true;
++		}
++		else if (builtin == spv::BuiltInSubgroupLocalInvocationId)
++		{
++			spv::Id local_id = emit_wave32_local_invocation_id(impl);
++			auto *folded = impl.allocate(spv::OpBitwiseAnd, instruction);
++			folded->add_id(local_id);
++			folded->add_id(impl.builder().makeUintConstant(31));
++			impl.add(folded);
++			return true;
++		}
++	}
++
+ 	if (impl.options.force_subgroup_size && builtin == spv::BuiltInSubgroupSize)
+ 	{
+ 		impl.rewrite_value(instruction, impl.builder().makeUintConstant(impl.options.force_subgroup_size));
+@@ -121,6 +390,9 @@ bool emit_wave_builtin_instruction(spv::BuiltIn builtin, Converter::Impl &impl,
+ 
+ bool emit_wave_boolean_instruction(spv::Op opcode, Converter::Impl &impl, const llvm::CallInst *instruction)
+ {
++	if (impl.wave32_emulation_active())
++		return emit_wave32_boolean_instruction(opcode, impl, instruction);
++
+ 	// Given how ReadFirstLane is questionable w.r.t undef, be defensive here for now.
+ #if 0
+ 	if (opcode == spv::OpGroupNonUniformAllEqual && wave_op_needs_helper_lane_masking(impl))
+@@ -245,6 +517,14 @@ bool emit_wave_ballot_instruction(Converter::Impl &impl, const llvm::CallInst *i
+ 	if (wave_op_needs_helper_lane_masking(impl))
+ 		bool_value = build_masked_ballot(impl, bool_value);
+ 
++	if (impl.wave32_emulation_active())
++	{
++		spv::Id is_upper = emit_wave32_is_upper_half(impl);
++		spv::Id half_ballot = emit_wave32_half_ballot(impl, bool_value, is_upper);
++		impl.rewrite_value(instruction, emit_wave32_fold_to_logical_ballot(impl, half_ballot));
++		return true;
++	}
++
+ 	auto *op = impl.allocate(spv::OpGroupNonUniformBallot, instruction,
+ 	                         builder.makeVectorType(builder.makeUintType(32), 4));
+ 	op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
+@@ -441,6 +721,30 @@ bool emit_wave_read_lane_first_instruction(Converter::Impl &impl, const llvm::Ca
+ 		return true;
+ 	}
+ 
++	if (impl.wave32_emulation_active())
++	{
++		// BroadcastFirst picks the first lane of the whole subgroup, which is the wrong lane for the upper half.
++		auto &builder = impl.builder();
++		spv::Id is_upper = emit_wave32_is_upper_half(impl);
++		spv::Id half_ballot = emit_wave32_half_ballot(impl, builder.makeBoolConstant(true), is_upper);
++
++		auto *lsb = impl.allocate(spv::OpGroupNonUniformBallotFindLSB, builder.makeUintType(32));
++		lsb->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
++		lsb->add_id(half_ballot);
++		impl.add(lsb);
++
++		auto *shuffle = impl.allocate(spv::OpGroupNonUniformShuffle, instruction);
++		shuffle->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
++		shuffle->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++		shuffle->add_id(lsb->id);
++		impl.add(shuffle);
++
++		builder.addCapability(spv::CapabilityGroupNonUniformBallot);
++		builder.addCapability(spv::CapabilityGroupNonUniformShuffle);
++		impl.shader_analysis.require_subgroup_shuffles = true;
++		return true;
++	}
++
+ 	if (wave_op_needs_helper_lane_masking(impl) && impl.wave_op_forced_helper_lanes.count(instruction) == 0)
+ 	{
+ 		auto *is_helper_lane = impl.allocate(spv::OpIsHelperInvocationEXT, impl.builder().makeBoolType());
+@@ -612,7 +916,16 @@ bool emit_wave_read_lane_at_instruction(Converter::Impl &impl, const llvm::CallI
+ 	auto *lane = instruction->getOperand(2);
+ 
+ 	Operation *op;
+-	if (llvm::isa<llvm::ConstantInt>(lane))
++	if (impl.wave32_emulation_active() && llvm::isa<llvm::ConstantInt>(lane))
++	{
++		// The lane is relative to the Wave32 the invocation belongs to, so we need a shuffle.
++		op = impl.allocate(spv::OpGroupNonUniformShuffle, instruction);
++		op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
++		op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++		op->add_id(emit_wave32_logical_to_physical_lane(impl, impl.get_id_for_value(lane)));
++		builder.addCapability(spv::CapabilityGroupNonUniformShuffle);
++	}
++	else if (llvm::isa<llvm::ConstantInt>(lane))
+ 	{
+ 		op = impl.allocate(spv::OpGroupNonUniformBroadcast, instruction);
+ 		op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
+@@ -661,7 +974,10 @@ bool emit_wave_read_lane_at_instruction(Converter::Impl &impl, const llvm::CallI
+ 			op = impl.allocate(spv::OpGroupNonUniformShuffle, instruction);
+ 			op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
+ 			op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
+-			op->add_id(impl.get_id_for_value(lane));
++			if (impl.wave32_emulation_active())
++				op->add_id(emit_wave32_logical_to_physical_lane(impl, impl.get_id_for_value(lane)));
++			else
++				op->add_id(impl.get_id_for_value(lane));
+ 			builder.addCapability(spv::CapabilityGroupNonUniformShuffle);
+ 
+ 			// For shuffle, wave64 is particularly slow on RDNA, so suggest wave32.
+@@ -697,6 +1013,22 @@ bool emit_wave_bit_count_instruction(spv::GroupOperation operation, Converter::I
+ {
+ 	auto &builder = impl.builder();
+ 
++	if (impl.wave32_emulation_active())
++	{
++		// Only count (or scan) the invocations of the current half. Bits of the other half are masked to zero,
++		// which makes the exclusive scan start at the first lane of the upper half as well.
++		spv::Id is_upper = emit_wave32_is_upper_half(impl);
++		spv::Id half_ballot = emit_wave32_half_ballot(impl, impl.get_id_for_value(instruction->getOperand(1)), is_upper);
++
++		auto *count = impl.allocate(spv::OpGroupNonUniformBallotBitCount, instruction);
++		count->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
++		count->add_literal(operation);
++		count->add_id(half_ballot);
++		impl.add(count);
++		builder.addCapability(spv::CapabilityGroupNonUniformBallot);
++		return true;
++	}
++
+ 	auto *ballot_op = impl.allocate(spv::OpGroupNonUniformBallot, builder.makeVectorType(builder.makeUintType(32), 4));
+ 	ballot_op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
+ 
+@@ -941,13 +1273,20 @@ bool emit_wave_active_op_instruction(Converter::Impl &impl, const llvm::CallInst
+ 
+ 	auto *op = impl.allocate(opcode, instruction);
+ 	op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
+-	op->add_literal(spv::GroupOperationReduce);
++	const bool wave32_emulation = impl.wave32_emulation_active();
++	op->add_literal(wave32_emulation ? spv::GroupOperationClusteredReduce : spv::GroupOperationReduce);
+ 
+ 	spv::Id input_value = impl.get_id_for_value(instruction->getOperand(1));
+ 	if (wave_op_needs_helper_lane_masking(impl))
+ 		input_value = build_mask_reduction_input_arith(impl, instruction, input_value, DXIL::WaveOpKind(op_kind));
+ 
+ 	op->add_id(input_value);
++	if (wave32_emulation)
++	{
++		// Cluster size 32 gives per-half reductions on a wave64 subgroup.
++		op->add_id(builder.makeUintConstant(32));
++		builder.addCapability(spv::CapabilityGroupNonUniformClustered);
++	}
+ 
+ 	impl.add(op);
+ 
+@@ -997,6 +1336,37 @@ bool emit_wave_prefix_op_instruction(Converter::Impl &impl, const llvm::CallInst
+ 		return false;
+ 	}
+ 
++	if (impl.wave32_emulation_active())
++	{
++		HelperCall helper_call;
++		switch (opcode)
++		{
++		case spv::OpGroupNonUniformFAdd:
++			helper_call = HelperCall::WaveHalfPrefixFAdd;
++			break;
++		case spv::OpGroupNonUniformIAdd:
++			helper_call = HelperCall::WaveHalfPrefixIAdd;
++			break;
++		case spv::OpGroupNonUniformFMul:
++			helper_call = HelperCall::WaveHalfPrefixFMul;
++			break;
++		default:
++			helper_call = HelperCall::WaveHalfPrefixIMul;
++			break;
++		}
++
++		spv::Id is_upper = emit_wave32_is_upper_half(impl);
++		spv::Id call_id = impl.spirv_module.get_helper_call_id(
++			helper_call, impl.get_type_id(instruction->getOperand(1)->getType()));
++		auto *call = impl.allocate(spv::OpFunctionCall, instruction);
++		call->add_id(call_id);
++		call->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++		call->add_id(is_upper);
++		impl.add(call);
++		builder.addCapability(spv::CapabilityGroupNonUniformArithmetic);
++		return true;
++	}
++
+ 	auto *op = impl.allocate(opcode, instruction);
+ 	op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
+ 	op->add_literal(spv::GroupOperationExclusiveScan);
+@@ -1028,7 +1398,10 @@ bool emit_wave_multi_prefix_count_bits_instruction(Converter::Impl &impl, const
+ 	spv::Id ballot[4];
+ 	for (unsigned i = 0; i < 4; i++)
+ 		ballot[i] = impl.get_id_for_value(instruction->getOperand(2 + i));
+-	op->add_id(impl.build_vector(builder.makeUintType(32), ballot, 4));
++	spv::Id partition_mask = impl.build_vector(builder.makeUintType(32), ballot, 4);
++	if (impl.wave32_emulation_active())
++		partition_mask = emit_wave32_logical_to_physical_mask(impl, partition_mask);
++	op->add_id(partition_mask);
+ 
+ 	if (!impl.options.nv_subgroup_partition_enabled &&
+ 	    wave_op_needs_helper_lane_masking(impl))
+@@ -1179,6 +1552,8 @@ bool emit_wave_multi_prefix_op_instruction(Converter::Impl &impl, const llvm::Ca
+ 		ballot[i] = impl.get_id_for_value(instruction->getOperand(2 + i));
+ 
+ 	spv::Id ballot_value = impl.build_vector(builder.makeUintType(32), ballot, 4);
++	if (impl.wave32_emulation_active())
++		ballot_value = emit_wave32_logical_to_physical_mask(impl, ballot_value);
+ 
+ 	// Have to explicitly ignore inactive lanes here to make sure that lanes in the same partition have equal
+ 	// partition values.
+@@ -1227,13 +1602,20 @@ bool emit_wave_active_bit_instruction(Converter::Impl &impl, const llvm::CallIns
+ 
+ 	auto *op = impl.allocate(opcode, instruction);
+ 	op->add_id(builder.makeUintConstant(spv::ScopeSubgroup));
+-	op->add_literal(spv::GroupOperationReduce);
++	const bool wave32_emulation = impl.wave32_emulation_active();
++	op->add_literal(wave32_emulation ? spv::GroupOperationClusteredReduce : spv::GroupOperationReduce);
+ 
+ 	spv::Id input_value = impl.get_id_for_value(instruction->getOperand(1));
+ 	if (wave_op_needs_helper_lane_masking(impl))
+ 		input_value = build_mask_reduction_input_bitwise(impl, instruction, input_value, DXIL::WaveBitOpKind(op_kind));
+ 
+ 	op->add_id(input_value);
++	if (wave32_emulation)
++	{
++		// Cluster size 32 gives per-half reductions on a wave64 subgroup.
++		op->add_id(builder.makeUintConstant(32));
++		builder.addCapability(spv::CapabilityGroupNonUniformClustered);
++	}
+ 
+ 	impl.add(op);
+ 
+@@ -1550,8 +1932,11 @@ bool emit_wave_match_instruction(Converter::Impl &impl, const llvm::CallInst *in
+ 	else
+ 	{
+ 		spv::Id call_id = impl.spirv_module.get_helper_call_id(HelperCall::WaveMatch, type_id);
+-		auto *call_op =
+-		    impl.allocate(spv::OpFunctionCall, instruction, builder.makeVectorType(builder.makeUintType(32), 4));
++		const bool wave32_emulation = impl.wave32_emulation_active();
++		spv::Id uvec4_type = builder.makeVectorType(builder.makeUintType(32), 4);
++		auto *call_op = wave32_emulation ?
++		    impl.allocate(spv::OpFunctionCall, uvec4_type) :
++		    impl.allocate(spv::OpFunctionCall, instruction, uvec4_type);
+ 		call_op->add_id(call_id);
+ 		call_op->add_id(value_id);
+ 
+@@ -1563,6 +1948,16 @@ bool emit_wave_match_instruction(Converter::Impl &impl, const llvm::CallInst *in
+ 		}
+ 
+ 		impl.add(call_op);
++
++		if (wave32_emulation)
++		{
++			// The helper matches against all active lanes of the subgroup. Restrict to the current half.
++			spv::Id is_upper = emit_wave32_is_upper_half(impl);
++			auto *masked = impl.allocate(spv::OpBitwiseAnd, uvec4_type);
++			masked->add_ids({ call_op->id, emit_wave32_half_mask(impl, is_upper) });
++			impl.add(masked);
++			impl.rewrite_value(instruction, emit_wave32_fold_to_logical_ballot(impl, masked->id));
++		}
+ 	}
+ 
+ 	return true;
+diff --git a/spirv_module.cpp b/spirv_module.cpp
+index 537bf72..60f5f61 100644
+--- a/spirv_module.cpp
++++ b/spirv_module.cpp
+@@ -65,6 +65,7 @@ struct SPIRVModule::Impl : BlockEmissionInterface
+ 	spv::Id build_wave_active_all_equal_masked(SPIRVModule &module, spv::Id type_id);
+ 	spv::Id build_wave_read_first_lane_masked(SPIRVModule &module, spv::Id type_id);
+ 	spv::Id build_wave_multi_prefix_count_bits(SPIRVModule &module);
++	spv::Id build_wave_half_split_op(SPIRVModule &module, HelperCall call, spv::Id type_id);
+ 	spv::Id build_wave_multi_prefix_op(SPIRVModule &module, spv::Op opcode, spv::Id type_id);
+ 	spv::Id build_robust_physical_cbv_load(SPIRVModule &module, spv::Id type_id, spv::Id ptr_type_id, unsigned alignment);
+ 	spv::Id build_robust_atomic_counter_op(SPIRVModule &module);
+@@ -130,6 +131,13 @@ struct SPIRVModule::Impl : BlockEmissionInterface
+ 	spv::Id quad_any_call_id = 0;
+ 	spv::Id wave_is_first_lane_masked_id = 0;
+ 	Vector<std::pair<spv::Id, spv::Id>> wave_match_call_ids;
++	struct WaveHalfSplitCall
++	{
++		HelperCall call;
++		spv::Id type_id;
++		spv::Id func_id;
++	};
++	Vector<WaveHalfSplitCall> wave_half_split_calls;
+ 	Vector<std::pair<spv::Id, spv::Id>> wave_active_all_equal_masked_ids;
+ 	Vector<std::pair<spv::Id, spv::Id>> wave_read_first_lane_masked_ids;
+ 	spv::Id image_r64_atomic_call_id = 0;
+@@ -958,6 +966,98 @@ spv::Id SPIRVModule::Impl::build_wave_is_first_lane_masked(SPIRVModule &module)
+ 	return wave_is_first_lane_masked_id;
+ }
+ 
++spv::Id SPIRVModule::Impl::build_wave_half_split_op(SPIRVModule &, HelperCall call, spv::Id type_id)
++{
++	// Wave32 emulation on a 64-wide subgroup.
++	// Subgroup operations only ever see the invocations that are active in the current control flow path.
++	// By branching on which 32-lane half the invocation belongs to, each half executes the operation on its own,
++	// which gives exactly the result a real Wave32 would give. This costs two (divergent) executions of the
++	// operation, but is correct for operations that cannot be expressed in terms of clustered reductions.
++	for (auto &entry : wave_half_split_calls)
++		if (entry.call == call && entry.type_id == type_id)
++			return entry.func_id;
++
++	spv::Op opcode;
++	const char *name;
++	bool is_scan = true;
++	spv::Id bool_type = builder.makeBoolType();
++	spv::Id ret_type = type_id;
++
++	switch (call)
++	{
++	case HelperCall::WaveHalfPrefixFAdd:
++		opcode = spv::OpGroupNonUniformFAdd;
++		name = "WaveHalfPrefixFAdd";
++		break;
++	case HelperCall::WaveHalfPrefixIAdd:
++		opcode = spv::OpGroupNonUniformIAdd;
++		name = "WaveHalfPrefixIAdd";
++		break;
++	case HelperCall::WaveHalfPrefixFMul:
++		opcode = spv::OpGroupNonUniformFMul;
++		name = "WaveHalfPrefixFMul";
++		break;
++	case HelperCall::WaveHalfPrefixIMul:
++		opcode = spv::OpGroupNonUniformIMul;
++		name = "WaveHalfPrefixIMul";
++		break;
++	case HelperCall::WaveHalfAllEqual:
++		opcode = spv::OpGroupNonUniformAllEqual;
++		name = "WaveHalfAllEqual";
++		is_scan = false;
++		ret_type = bool_type;
++		break;
++	default:
++		return 0;
++	}
++
++	builder.addCapability(is_scan ? spv::CapabilityGroupNonUniformArithmetic : spv::CapabilityGroupNonUniformVote);
++
++	auto *current_build_point = builder.getBuildPoint();
++	spv::Block *entry = nullptr;
++	auto *func = builder.makeFunctionEntry(spv::NoPrecision, ret_type, name,
++	                                       { type_id, bool_type }, {}, &entry);
++
++	auto *lower_block = func->newBlock(builder.getUniqueId());
++	auto *upper_block = func->newBlock(builder.getUniqueId());
++	auto *merge_block = func->newBlock(builder.getUniqueId());
++	spv::Id result_ids[2] = {};
++
++	builder.setBuildPoint(entry);
++	builder.createSelectionMerge(merge_block, 0);
++	// Parameter 1 is "invocation is in the upper half of the subgroup".
++	builder.createConditionalBranch(func->getParamId(1), upper_block, lower_block);
++
++	spv::Block *blocks[2] = { lower_block, upper_block };
++	for (unsigned i = 0; i < 2; i++)
++	{
++		builder.setBuildPoint(blocks[i]);
++		auto op = std::make_unique<spv::Instruction>(builder.getUniqueId(), ret_type, opcode);
++		op->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
++		if (is_scan)
++			op->addImmediateOperand(spv::GroupOperationExclusiveScan);
++		op->addIdOperand(func->getParamId(0));
++		result_ids[i] = op->getResultId();
++		add_instruction(blocks[i], std::move(op));
++		builder.createBranch(merge_block);
++	}
++
++	builder.setBuildPoint(merge_block);
++	auto phi = std::make_unique<spv::Instruction>(builder.getUniqueId(), ret_type, spv::OpPhi);
++	phi->addIdOperand(result_ids[0]);
++	phi->addIdOperand(lower_block->getId());
++	phi->addIdOperand(result_ids[1]);
++	phi->addIdOperand(upper_block->getId());
++	spv::Id ret_id = phi->getResultId();
++	add_instruction(merge_block, std::move(phi));
++
++	builder.makeReturnValue(ret_id);
++	builder.setBuildPoint(current_build_point);
++
++	wave_half_split_calls.push_back({ call, type_id, func->getId() });
++	return func->getId();
++}
++
+ spv::Id SPIRVModule::Impl::build_wave_match(SPIRVModule &module, spv::Id type_id)
+ {
+ 	for (auto &type : wave_match_call_ids)
+@@ -3311,6 +3411,13 @@ spv::Id SPIRVModule::Impl::get_helper_call_id(SPIRVModule &module, HelperCall ca
+ 	case HelperCall::WaveMultiPrefixCountBits:
+ 		return build_wave_multi_prefix_count_bits(module);
+ 
++	case HelperCall::WaveHalfPrefixFAdd:
++	case HelperCall::WaveHalfPrefixIAdd:
++	case HelperCall::WaveHalfPrefixFMul:
++	case HelperCall::WaveHalfPrefixIMul:
++	case HelperCall::WaveHalfAllEqual:
++		return build_wave_half_split_op(module, call, type_id);
++
+ 	case HelperCall::WaveMultiPrefixFAdd:
+ 		return build_wave_multi_prefix_op(module, spv::OpGroupNonUniformFAdd, type_id);
+ 	case HelperCall::WaveMultiPrefixIAdd:
+diff --git a/spirv_module.hpp b/spirv_module.hpp
+index 2d53ac6..0332f46 100644
+--- a/spirv_module.hpp
++++ b/spirv_module.hpp
+@@ -60,6 +60,12 @@ enum class HelperCall
+ 	WaveMultiPrefixBitOr,
+ 	WaveMultiPrefixBitXor,
+ 	WaveMultiPrefixCountBits,
++	// Wave32-on-wave64 emulation. Executes the operation separately for each 32-lane half of the subgroup.
++	WaveHalfPrefixFAdd,
++	WaveHalfPrefixIAdd,
++	WaveHalfPrefixFMul,
++	WaveHalfPrefixIMul,
++	WaveHalfAllEqual,
+ 	RobustAtomicCounter,
+ 	QuadAll,
+ 	QuadAny,
